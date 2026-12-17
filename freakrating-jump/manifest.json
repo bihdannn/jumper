@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "FreakRating — читы: жамп буст, полёт, ноуклип, баскетбол",
+  "version": "1.2.0",
+  "description": "Жамп буст 1–10×, полёт, ноуклип и точный бросок в кольцо в 3D-мире FreakRating.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://freakrating.lol/*",
+        "https://www.freakrating.lol/*"
+      ],
+      "js": ["jump.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}
