@@ -114,21 +114,39 @@ for (const [saved, k] of [['2', 2], ['5', 5], ['10', 10], ['999', 10], ['0', 1]]
   for (let i = 0; i < 60; i++) eng.stepPhysics(1 / 60);
   eng.keys.clear();
   assert.equal(eng.motion, 'noclip', 'в полёте движок в режиме noclip');
-  // Скорость полёта ограничена 6.5 блока/с (по диагонали W+Space — по 4.6 на ось).
-  const diag = 6.5 / Math.SQRT2;
+  // Скорость полёта — как ходьба (4 бл/с): по диагонали W+Space — по 4/√2 на ось.
+  const diag = 4 / Math.SQRT2;
   assert.ok(Math.abs(eng.position.y - (4 + diag)) < 1e-6, 'Space поднимает вверх, y=' + eng.position.y);
   assert.ok(Math.abs(eng.position.z + diag) < 1e-6, 'W летит вперёд, z=' + eng.position.z);
   const speed = Math.hypot(eng.position.y - 4, eng.position.z) / 1;
-  assert.ok(speed <= 6.5 + 1e-6, 'скорость полёта не больше 6.5, получено ' + speed);
-  assert.equal(eng.onGround, false, 'в полёте не приземляется');
+  assert.ok(speed <= 4 + 1e-6, 'скорость полёта не больше 4, получено ' + speed);
+  assert.equal(eng.onGround, true, 'в полёте считается «на земле» (нужно комнате «Колонна» для climb_mark)');
   // Поза уходит на сервер как есть, без подмены — координаты настоящие.
   eng.callbacks.move(eng.pose());
   const raw = eng.sent.at(-1);
   assert.ok(raw[0] === eng.position.x && raw[1] === eng.position.y && raw[2] === eng.position.z, 'исходящая поза = реальные координаты');
+  // fix от сервера в полёте — не игнорируем: возвращаемся в принятую сервером точку,
+  // иначе другие видят игрока на старом месте. Повторный fix снижает скорость.
   eng.position.x = 5; eng.corrections = 0;
-  eng.correct([0, 0, 0]);
-  assert.equal(eng.position.x, 5, 'на ×1 в полёте возврат античита игнорируется');
-  assert.equal(eng.corrections, 0);
+  eng.correct([0, 10, 0]);
+  assert.equal(eng.position.x, 0, 'в полёте fix возвращает в точку сервера');
+  assert.equal(eng.corrections, 1);
+  assert.equal(api.fixes, 1);
+  assert.equal(api.flySpeed, 4, 'одиночный fix скорость не режет');
+  eng.position.x = 5;
+  eng.correct([0, 10, 0]);
+  assert.equal(eng.position.x, 0, 'повторный fix тоже возвращает в точку сервера');
+  assert.equal(eng.corrections, 2);
+  assert.equal(api.flySpeed, 3, 'повторный fix подряд снижает скорость полёта');
+  // Диагностика для панели: сколько поз ушло, куда сервер вернул, история fix.
+  assert.equal(api.sent, 1, 'панель считает исходящие позы');
+  const d = api.diag();
+  assert.equal(d.fixes, 2, 'диагностика видит оба fix');
+  assert.deepEqual(d.lastFix, [0, 10, 0], 'диагностика помнит точку сервера');
+  assert.equal(d.lastFixFrom[0], 5, 'диагностика помнит, откуда вернули');
+  assert.equal(d.fixLog.length, 2, 'история fix');
+  assert.equal(d.fixLog[1].at[1], 10, 'в истории точка сервера');
+  assert.equal(d.fly, true);
   api.setFly(false);
   eng.stepPhysics(1 / 60);
   assert.equal(eng.motion, 'walk', 'после выключения полёта обычный режим');
@@ -188,6 +206,8 @@ for (const [saved, k] of [['2', 2], ['5', 5], ['10', 10], ['999', 10], ['0', 1]]
   assert.ok(ws && fakeSocket === ws && ws instanceof FakeWS, 'сокет перехвачен обёрткой');
   assert.equal(ws.readyState, 1);
   ws.send(JSON.stringify(['1', '1', 'lv:world', 'phx_join', {}]));
+  // Канал мира join'ится на том же сокете позже LiveView — топик lv: не должен теряться.
+  ws.send(JSON.stringify(['7', '2', 'world:live', 'phx_join', {}]));
   ws.send(JSON.stringify(['1', '2', 'lv:world', 'event', { type: 'hook', event: 'hoop_state', value: {}, cid: 11 }]));
   api.shoot();
   const frame = JSON.parse(ws.sent.at(-1));
@@ -210,4 +230,88 @@ for (const [saved, k] of [['2', 2], ['5', 5], ['10', 10], ['999', 10], ['0', 1]]
   assert.equal(ws.sent.length, count, 'вне зала ничего не отправляется');
 }
 
-console.log('ok: jump boost ×1…×10, высота, клэмп, отсутствие рэгдолла после буста, полёт и обход античита (включая запоздалый fix после выключения), точный бросок в кольцо');
+// Колокол на вершине «Колонны»: полёт не вылетает за габариты комнаты, climb_top уходит на сервер.
+{
+  const eng = await load(null, true);
+  const api = globalThis.window.__frJump;
+  const ws = new globalThis.window.WebSocket('wss://test/live/websocket');
+  ws.send(JSON.stringify(['1', '1', 'lv:world', 'phx_join', {}]));
+  ws.send(JSON.stringify(['1', '2', 'lv:world', 'event', { type: 'hook', event: 'climb_mark', value: { tier: 1, _room: 'mall-climb' }, cid: 7 }]));
+  eng.roomId = 'mall-climb';
+  api.setFly(true);
+  eng.position.x = 40; eng.position.y = 300; eng.position.z = -20;
+  eng.stepPhysics(1 / 60);
+  assert.ok(eng.position.x <= 30.5 && eng.position.x >= -0.5 && Math.abs(eng.position.z) <= 12 && eng.position.y <= 241,
+    'в «Колонне» полёт не вылетает за габариты комнаты: ' + JSON.stringify(eng.position));
+  // Вдали от колокола climb_top не шлём.
+  let count = ws.sent.length;
+  api.ring();
+  assert.equal(ws.sent.length, count, 'вдали от колокола звонок не отправляется');
+  // На вершине у колокола — шлём climb_top с _room.
+  eng.position.x = 15.5; eng.position.y = 239.6; eng.position.z = 0;
+  eng.stepPhysics(1 / 60);
+  api.ring();
+  const frame = JSON.parse(ws.sent.at(-1));
+  assert.equal(frame[4].type, 'hook');
+  assert.equal(frame[4].event, 'climb_top');
+  assert.equal(frame[4].value._room, 'mall-climb');
+  assert.equal(frame[4].cid, 7, 'cid компонента LiveVue');
+  // Ответ сервера (отказ) обрабатывается и не ломает расширение.
+  ws.emit('message', JSON.stringify(['1', frame[1], 'lv:world', 'phx_reply', { status: 'ok', response: { reply: { ok: false, error: 'До вершины ещё лезть.' } } }]));
+  assert.equal(api.fly, true, 'после ответа сервера полёт продолжает работать');
+}
+
+// Вход на вершину «Колонны»: подмена позы в исходящем switch_room и звонок после неё.
+{
+  const eng = await load(null, true);
+  const api = globalThis.window.__frJump;
+  const ws = new globalThis.window.WebSocket('wss://test/live/websocket');
+  ws.send(JSON.stringify(['1', '1', 'lv:world', 'phx_join', {}]));
+  ws.send(JSON.stringify(['7', '2', 'world:live', 'phx_join', {}]));
+  ws.send(JSON.stringify(['1', '3', 'lv:world', 'event', { type: 'hook', event: 'switch_room', value: { room: 'mall-climb', pose: [2, 0, 0, -Math.PI / 2, 0], via: 'menu' }, cid: 3 }]));
+  let last = JSON.parse(ws.sent.at(-1));
+  assert.deepEqual(last[4].value.pose, [2, 0, 0, -Math.PI / 2, 0], 'без входа на вершину поза не меняется');
+  assert.equal(api.summitInjected, 0);
+
+  api.setSummitEntry(true);
+  assert.equal(api.summitEntry, true, 'вход на вершину включается');
+  ws.send(JSON.stringify(['1', '4', 'lv:world', 'event', { type: 'hook', event: 'switch_room', value: { room: 'lobby', pose: [1, 0, 1, 0, 0], via: 'menu' } }]));
+  last = JSON.parse(ws.sent.at(-1));
+  assert.deepEqual(last[4].value.pose, [1, 0, 1, 0, 0], 'другие комнаты не трогаем');
+
+  ws.send(JSON.stringify(['1', '5', 'lv:world', 'event', { type: 'hook', event: 'switch_room', value: { room: 'mall-climb', pose: [2, 0, 0, -Math.PI / 2, 0], via: 'menu', safe_mode: false }, cid: 3 }]));
+  last = JSON.parse(ws.sent.at(-1));
+  assert.deepEqual(last[4].value.pose, [15.5, 240.6, 1.0, -Math.PI / 2, 0.05], 'поза входа в «Колонну» заменена на площадку колокола');
+  assert.equal(last[4].value.room, 'mall-climb');
+  assert.equal(last[4].value.via, 'menu');
+  assert.equal(last[4].value.safe_mode, false);
+  assert.equal(last[4].event, 'switch_room');
+  assert.equal(last[2], 'lv:world');
+  assert.equal(api.summitInjected, 1);
+  assert.ok(api.lastSwitchFrame, 'подменённый кадр сохранён для отладки');
+
+  ws.emit('message', JSON.stringify(['1', '5', 'lv:world', 'phx_reply', { status: 'ok', response: { ok: false, error: 'нельзя так входить' } }]));
+  assert.equal(api.lastSwitchReply.error, 'нельзя так входить', 'ответ сервера на подменённый вход виден в API');
+
+  eng.roomId = 'mall-climb';
+  eng.position.x = 2; eng.position.y = 0; eng.position.z = 0;
+  eng.stepPhysics(1 / 60);
+  const count = ws.sent.length;
+  api.ring();
+  assert.equal(ws.sent.length, count + 1, 'после подмены входа climb_top уходит на сервер даже из старой локальной позиции');
+  const ringFrame = JSON.parse(ws.sent.at(-1));
+  assert.equal(ringFrame[4].event, 'climb_top');
+  assert.equal(ringFrame[2], 'lv:world', 'hook-событие уходит в LiveView-топик, а не в world:live');
+  assert.equal(ringFrame[0], '1', 'join_ref LiveView-канала');
+  assert.equal(ringFrame[4].value._room, 'mall-climb');
+
+  eng.roomId = 'lobby';
+  eng.stepPhysics(1 / 60);
+  assert.equal(api.summitInjected, 0, 'после выхода из «Колонны» флаг подмены сбрасывается');
+  api.setSummitEntry(false);
+  ws.send(JSON.stringify(['1', '6', 'lv:world', 'event', { type: 'hook', event: 'switch_room', value: { room: 'mall-climb', pose: [2, 0, 0, -Math.PI / 2, 0], via: 'menu' } }]));
+  last = JSON.parse(ws.sent.at(-1));
+  assert.deepEqual(last[4].value.pose, [2, 0, 0, -Math.PI / 2, 0], 'после выключения поза снова обычная');
+}
+
+console.log('ok: jump boost ×1…×10, высота, клэмп, отсутствие рэгдолла после буста, полёт и обход античита (включая запоздалый fix после выключения), точный бросок в кольцо, колокол на вершине, подмена входа на вершину через switch_room');

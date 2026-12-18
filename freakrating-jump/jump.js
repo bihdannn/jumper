@@ -19,6 +19,9 @@
   const BASE_HEIGHT = 1.1;
   /* Движок роняет в рэгдолл при приземлении быстрее 17; после буста гасим падение чуть ниже порога. */
   const FALL_CAP = 16.5;
+  const SUMMIT_ROOM = 'mall-climb';
+  /* Вторая ступень подиума под колоколом (верх 240.6): до центра колокола (15.5; 0) 1 м. */
+  const SUMMIT_POSE = [15.5, 240.6, 1.0, -Math.PI / 2, 0.05];
 
   let boost = 1;
   let hooked = false;
@@ -30,19 +33,36 @@
   let valueEl = null;
   let heightEl = null;
   let statusEl = null;
+  let diagEl = null;
   let flyEl = null;
   let noclipEl = null;
   let presetEls = [];
+  let summitEl = null;
   let jumpApplied = false;
   let boostedAir = false;
   let flyOn = false;
   let flyOwned = false;
   let noclipOn = false;
   let cheatLatched = false;
-  /* Скорость полёта подобрана под серверную проверку: быстрее ~6.5 блока/с
-     сервер отбрасывает позу и другим игрокам тебя не видно. */
-  let flySpeed = 6.5;
+  /* Скорость полёта — как обычная ходьба (4.3): сервер точно принимает такую скорость.
+     Если сервер всё же пришлёт fix, возвращаемся в его точку и снижаем скорость. */
+  let flySpeed = 4;
+  let fixCount = 0;
+  let lastFix = null;
+  let lastFixAt = 0;
+  let lastFixFrame = null;
+  /* Диагностика полёта: что реально ушло на сервер и куда он вернул. */
+  let sentCount = 0;
+  let sentPose = null;
+  let lastFixFrom = null;
+  const fixLog = [];
   let live = null;
+  let summitEntry = false;
+  let summitInjected = 0;
+  let summitPending = null;
+  let lastSwitchFrame = null;
+  let lastSwitchReply = null;
+  let lastRoomId = null;
   const wrapped = new WeakSet();
 
   /* ================= Баскетбол: автобросок в кольцо =================
@@ -261,11 +281,19 @@
   function noteFrame(st, raw) {
     if (typeof raw !== 'string') return;
     let f; try { f = JSON.parse(raw); } catch { return; }
-    if (!Array.isArray(f)) return;
+    if (!Array.isArray(f) || typeof f[2] !== 'string') return;
     const ref = parseInt(f[1], 10);
     if (ref > st.maxRef) st.maxRef = ref;
-    if (f[3] === 'phx_join' || (f[3] === 'event' && typeof f[2] === 'string' && f[2].startsWith('lv:'))) {
-      st.joinRef = f[0]; st.topic = f[2];
+    const topic = f[2];
+    /* На одном сокете и LiveView-канал (lv:*), и канал мира (world:live):
+       запоминаем join_ref именно LiveView-канала. */
+    if (f[3] === 'phx_join' && topic.startsWith('lv:')) {
+      st.lvTopic = topic; st.lvJoinRef = f[0];
+    } else if (topic === st.lvTopic && f[0] != null) {
+      st.lvJoinRef = f[0];
+    }
+    if (f[3] === 'event' && topic.startsWith('lv:')) {
+      if (!st.lvTopic) { st.lvTopic = topic; st.lvJoinRef = f[0]; }
       const pl = f[4];
       if (pl && typeof pl === 'object' && pl.type === 'hook' && pl.cid !== undefined) {
         st.cid = pl.cid;
@@ -275,14 +303,40 @@
   }
 
   function readFrame(st, raw) {
-    if (typeof raw !== 'string' || !st.waits.size) return;
+    if (typeof raw !== 'string') return;
     let f; try { f = JSON.parse(raw); } catch { return; }
-    if (!Array.isArray(f) || f[3] !== 'phx_reply') return;
+    if (!Array.isArray(f)) return;
+    if (f[2] === 'world:live' && f[3] === 'fix') lastFixFrame = f;
+    if (summitPending && f[2] === summitPending.topic && String(f[1]) === String(summitPending.ref) && f[3] === 'phx_reply') {
+      let resp = (f[4] && f[4].response !== undefined ? f[4].response : f[4]) || null;
+      if (resp && resp.reply && typeof resp.reply === 'object') resp = resp.reply;
+      lastSwitchReply = resp;
+      summitPending = null;
+      if (resp && resp.ok === false) hoopSay('сервер отклонил вход на вершину: ' + (resp.error || resp.hint || 'отказ'));
+    }
+    if (!st.waits.size || f[3] !== 'phx_reply') return;
     const key = String(f[1]);
     const cb = st.waits.get(key);
     if (!cb) return;
     st.waits.delete(key);
     try { cb(f[4] && f[4].response); } catch {}
+  }
+
+  /* При входе в комнату сервер принимает позу от клиента (switch_room). Подменяем
+     позу входа в «Колонну» на площадку под колоколом — остальной поток смены
+     комнаты остаётся штатным, а серверная позиция становится на вершине. */
+  function rewriteSwitchFrame(raw) {
+    if (!summitEntry || typeof raw !== 'string') return raw;
+    let f; try { f = JSON.parse(raw); } catch { return raw; }
+    if (!Array.isArray(f) || f[3] !== 'event' || !f[4] || typeof f[4] !== 'object') return raw;
+    const pl = f[4];
+    if (pl.type !== 'hook' || pl.event !== 'switch_room' || !pl.value || pl.value.room !== SUMMIT_ROOM) return raw;
+    pl.value.pose = SUMMIT_POSE.slice();
+    lastSwitchFrame = f;
+    summitInjected++;
+    summitPending = { topic: f[2], ref: f[1] };
+    hoopSay('вход в «Колонну»: отправлена поза вершины');
+    return JSON.stringify(f);
   }
 
   function hookSockets() {
@@ -293,11 +347,15 @@
     class FRWebSocket extends Native {
       constructor(...args) {
         super(...args);
-        const st = { maxRef: 0, joinRef: null, topic: null, cid: undefined, cids: {}, waits: new Map() };
+        const st = { maxRef: 0, lvTopic: null, lvJoinRef: null, cid: undefined, cids: {}, waits: new Map() };
         wsSeen.set(this, st);
         sockList.add(this);
         const send = this.send.bind(this);
-        this.send = (data) => { noteFrame(st, data); return send(data); };
+        this.send = (data) => {
+          const out = rewriteSwitchFrame(data);
+          noteFrame(st, out);
+          return send(out);
+        };
         this.addEventListener('message', (ev) => readFrame(st, ev.data));
         this.addEventListener('close', () => sockList.delete(this));
       }
@@ -309,14 +367,14 @@
   function sendLive(event, value, onReply) {
     for (const ws of sockList) {
       const st = wsSeen.get(ws);
-      if (!st || ws.readyState !== 1 || !st.topic || !st.topic.startsWith('lv:')) continue;
+      if (!st || ws.readyState !== 1 || !st.lvTopic) continue;
       const ref = String(++st.maxRef);
       const payload = { type: 'hook', event, value };
       /* cid компонента LiveVue: для hoop_shoot сначала ищем cid того же хука (hoop_state). */
       const cid = st.cids[event] !== undefined ? st.cids[event] : st.cid;
-      if (cid !== undefined) payload.cid = cid;
+      if (typeof cid === 'number') payload.cid = cid;
       if (onReply) st.waits.set(ref, onReply);
-      ws.send(JSON.stringify([st.joinRef, ref, st.topic, 'event', payload]));
+      ws.send(JSON.stringify([st.lvJoinRef, ref, st.lvTopic, 'event', payload]));
       return true;
     }
     return false;
@@ -349,10 +407,34 @@
     hoopSay('бросаю: угол ' + Math.round(sol.pitch / D2R) + '°, сила ' + Math.round(sol.power * 100) + '%');
   }
 
+  /* Колокол на вершине «Колонны» (mall-climb, 240 м, центр площадки x≈15.5, z≈0):
+     клиент шлёт climb_top, сервер проверяет высоту и выдаёт плащ покорителя. */
+  function ringBell() {
+    const p = live && live.position;
+    if (!p) return hoopSay('движок ещё не в мире');
+    if (live.roomId && live.roomId !== SUMMIT_ROOM) return hoopSay('колокол — на вершине «Колонны» (mall-climb), а ты в комнате ' + live.roomId);
+    const dist = Math.hypot(p.x - 15.5, p.z);
+    /* Если вход на вершину подменялся, локальная поза может отставать от серверной —
+       отправляем запрос, пусть решает сервер. */
+    if (!summitInjected && (p.y <= 239 || dist >= 1.8)) {
+      return hoopSay('до колокола далеко: ты (' + p.x.toFixed(1) + '; ' + p.y.toFixed(1) + '; ' + p.z.toFixed(1) +
+        '), нужно (15.5; >239; 0), до центра ' + dist.toFixed(1) + ' м — лети к центру площадки');
+    }
+    const sent = sendLive('climb_top', { _room: SUMMIT_ROOM }, (resp) => {
+      const r = resp && resp.reply && typeof resp.reply === 'object' ? resp.reply : resp;
+      if (!r || r.ok === false) return hoopSay('сервер: ' + ((r && r.error) || 'звонок отклонён'));
+      const secs = typeof r.seconds === 'number' ? ' за ' + Math.round(r.seconds) + ' с' : '';
+      hoopSay('Вершина взята' + secs + '!' + (r.cape ? ' Плащ покорителя твой — надень у гардероба.' : r.first ? ' Приз — в кладовке квартиры.' : ''), true);
+    });
+    if (!sent) return hoopSay('нет связи с сервером — звонок не отправлен');
+    hoopSay('бью в колокол…');
+  }
+
   hookSockets();
   try {
     window.addEventListener('keydown', (e) => {
       if (e.code === 'F8') { e.preventDefault(); shootHoop(); }
+      else if (e.code === 'F9') { e.preventDefault(); ringBell(); }
     }, true);
   } catch {}
 
@@ -405,7 +487,25 @@
     if (typeof P.correct === 'function') {
       const correct = P.correct;
       P.correct = function (at, look) {
-        if (boost > 1 || flyOn || cheatLatched) return;
+        /* В полёте fix — это ответ сервера «твоя поза не принята, вот последняя принятая».
+           Игнорировать его нельзя: локально мы улетим, а другие останутся видеть нас
+           на старом месте. Возвращаемся в точку сервера; если fix повторился сразу —
+           значит скорость всё ещё выше лимита, снижаем её. */
+        if (flyOn) {
+          fixCount++;
+          lastFix = at;
+          lastFixFrom = [this.position.x, this.position.y, this.position.z];
+          fixLog.push({ t: Date.now(), at: [at[0], at[1], at[2]], from: lastFixFrom });
+          if (fixLog.length > 10) fixLog.shift();
+          const now = Date.now();
+          if (now - lastFixAt < 2000 && flySpeed > 1.25) {
+            flySpeed = Math.max(1.25, Math.round(flySpeed * 0.75 * 4) / 4);
+            hoopSay('сервер вернул на место — скорость полёта ' + fmt(flySpeed) + ' бл/с');
+          }
+          lastFixAt = now;
+          return correct.call(this, at, look);
+        }
+        if (boost > 1 || cheatLatched) return;
         return correct.call(this, at, look);
       };
     }
@@ -417,6 +517,22 @@
         updateStatus();
       }
       live = this;
+      /* Позы уходят в сеть из callbacks.move (engine.frame → move), а не из stepPhysics.
+         Считаем их, чтобы панель показывала, что сервер реально получил. */
+      const cb = this.callbacks;
+      if (cb && typeof cb.move === 'function' && !cb.__frMoveHooked) {
+        const move = cb.move;
+        cb.__frMoveHooked = true;
+        cb.move = function (pose) {
+          sentCount++;
+          sentPose = [pose[0], pose[1], pose[2]];
+          return move.apply(this, arguments);
+        };
+      }
+      if (this.roomId !== lastRoomId) {
+        if (lastRoomId === SUMMIT_ROOM) summitInjected = 0;
+        lastRoomId = this.roomId;
+      }
       try {
         const solids = this.room && this.room.solids;
         if (solids) wrapSolids(solids);
@@ -447,7 +563,15 @@
           this.position.y += my * k;
         }
         this.velocityY = 0;
-        this.onGround = false;
+        /* В полёте считаемся «на земле»: комната «Колонна» (mall-climb) следит за
+           высотой только у приземлённого игрока и шлёт серверу climb_mark. */
+        this.onGround = true;
+        /* За пределами габаритов комнаты сервер позы не принимает — не вылетаем. */
+        if (this.roomId === 'mall-climb') {
+          this.position.x = clampN(this.position.x, -0.5, 30.5);
+          this.position.y = clampN(this.position.y, 0, 241);
+          this.position.z = clampN(this.position.z, -12, 12);
+        }
         if (this.knockback && this.knockback.set) this.knockback.set(0, 0, 0);
         return;
       } else if (flyOwned) {
@@ -456,7 +580,8 @@
           this.motion = 'walk';
           this.velocityY = 0;
         }
-        if (!this.onGround) boostedAir = true;
+        this.onGround = false;
+        boostedAir = true;
         try { this.lastSent = ''; } catch {}
       }
       jumpApplied = false;
@@ -520,9 +645,16 @@
     '#fr-jump-panel .frj-noclip{width:100%;margin-top:6px;padding:10px 0;font:inherit;font-size:12px;letter-spacing:.08em;background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;border-radius:9px;cursor:pointer}',
     '#fr-jump-panel .frj-noclip:hover{border-color:' + ACCENT + '}',
     '#fr-jump-panel .frj-noclip.on{background:#a78bfa;border-color:#a78bfa;color:#09090b;font-weight:700}',
+    '#fr-jump-panel .frj-summit{width:100%;margin-top:6px;padding:10px 0;font:inherit;font-size:12px;letter-spacing:.08em;background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;border-radius:9px;cursor:pointer}',
+    '#fr-jump-panel .frj-summit:hover{border-color:#4ade80}',
+    '#fr-jump-panel .frj-summit.on{background:#4ade80;border-color:#4ade80;color:#09090b;font-weight:700}',
     '#fr-jump-panel .frj-hoop{width:100%;margin-top:6px;padding:10px 0;font:inherit;font-size:12px;letter-spacing:.08em;background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;border-radius:9px;cursor:pointer}',
     '#fr-jump-panel .frj-hoop:hover{border-color:#f97316}',
+    '#fr-jump-panel .frj-bell{width:100%;margin-top:6px;padding:10px 0;font:inherit;font-size:12px;letter-spacing:.08em;background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;border-radius:9px;cursor:pointer}',
+    '#fr-jump-panel .frj-bell:hover{border-color:#facc15}',
     '#fr-jump-panel .frj-hoop-msg{margin-top:6px;font-size:10px;line-height:1.35;color:#fdba74;min-height:14px}',
+    '#fr-jump-panel .frj-diag{margin-top:6px;font-size:10px;line-height:1.35;color:#67e8f9;cursor:pointer}',
+    '#fr-jump-panel .frj-diag:hover{color:#a5f3fc}',
     '#fr-jump-panel .frj-foot{margin-top:10px;display:flex;align-items:flex-end;justify-content:space-between;gap:10px;font-size:10px;line-height:1.45;color:#a1a1aa}',
     '#fr-jump-panel .frj-foot #frj-status{color:#d4d4d8}',
     '#fr-jump-panel .frj-keys{text-align:right;white-space:nowrap}',
@@ -539,8 +671,61 @@
     if (boost > 1) parts.push('буст ×' + fmt(boost));
     if (flyOn) parts.push('полёт');
     if (noclipOn) parts.push('ноуклип');
+    if (summitEntry) parts.push('вход на вершину');
     if (!parts.length) { setStatus(cheatLatched ? 'обычный прыжок · античит обойдён' : 'обычный прыжок'); return; }
     setStatus(parts.join(' · ') + ' активен · античит обойдён');
+  }
+
+  /* Диагностика полёта прямо в панели: не нужно лезть в консоль. */
+  function diagText() {
+    if (!flyOn && !sentCount && !fixCount && !summitInjected) return '';
+    const bits = [];
+    if (flyOn) bits.push('полёт ' + fmt(flySpeed) + ' бл/с');
+    if (sentCount) bits.push('поз ' + sentCount);
+    if (fixCount) {
+      const age = lastFixAt ? Math.max(0, (Date.now() - lastFixAt) / 1000) : 0;
+      let s = 'fix ' + fixCount + ' · ' + (age < 90 ? fmt(age) + ' с назад' : Math.round(age / 60) + ' мин назад');
+      if (lastFix && lastFixFrom) {
+        const d = Math.hypot(lastFixFrom[0] - lastFix[0], lastFixFrom[1] - lastFix[1], lastFixFrom[2] - lastFix[2]);
+        s += ' · откат ' + fmt(d) + ' бл';
+      }
+      bits.push(s);
+    }
+    if (summitInjected) bits.push('вершина ' + summitInjected);
+    return bits.join(' · ') + ' · 📋';
+  }
+
+  function paintDiag() {
+    if (!diagEl) return;
+    const text = diagText();
+    if (diagEl.hidden !== !text) diagEl.hidden = !text;
+    if (diagEl.textContent !== text) diagEl.textContent = text;
+  }
+
+  function diagJson() {
+    return JSON.stringify({
+      room: live ? live.roomId : null,
+      pos: live ? [live.position.x, live.position.y, live.position.z] : null,
+      fly: flyOn, flySpeed, fixes: fixCount, sent: sentCount, sentPose,
+      lastFix, lastFixFrom, lastFixAt, fixLog,
+      summitEntry, summitInjected, lastSwitchReply
+    }, null, 1);
+  }
+
+  function copyDiag() {
+    const text = diagJson();
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+      document.body.append(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      hoopSay('диагностика в буфере — вставь в чат', false);
+    } catch {
+      hoopSay('буфер недоступен: ' + text.slice(0, 120), false);
+    }
   }
 
   function paintFly() {
@@ -568,6 +753,23 @@
     if (noclipOn) cheatLatched = true;
     paintFly();
     updateStatus();
+  }
+
+  function paintSummit() {
+    if (!summitEl) return;
+    summitEl.classList.toggle('on', summitEntry);
+    summitEl.setAttribute('aria-pressed', String(summitEntry));
+    summitEl.textContent = summitEntry ? '🏔 ВХОД НА ВЕРШИНУ: ВКЛ' : '🏔 ВХОД НА ВЕРШИНУ: ВЫКЛ';
+  }
+
+  function setSummitEntry(on) {
+    summitEntry = !!on;
+    if (summitEntry) cheatLatched = true;
+    paintSummit();
+    updateStatus();
+    hoopSay(summitEntry
+      ? 'вход на вершину: вкл — зайди в «Колонну» через меню комнат: поза входа станет площадкой у колокола'
+      : 'вход на вершину: выкл', false);
   }
 
   function paint() {
@@ -629,8 +831,11 @@
       '<div class="frj-presets"></div>',
       '<button id="frj-fly" class="frj-fly" type="button" aria-pressed="false">✈ ЛЕТАТЬ: ВЫКЛ</button>',
       '<button id="frj-noclip" class="frj-noclip" type="button" aria-pressed="false">◈ НОУКЛИП: ВЫКЛ</button>',
+      '<button id="frj-summit" class="frj-summit" type="button" aria-pressed="false">🏔 ВХОД НА ВЕРШИНУ: ВЫКЛ</button>',
+      '<button id="frj-bell" class="frj-bell" type="button">🔔 УДАРИТЬ В КОЛОКОЛ · F9</button>',
       '<button id="frj-hoop" class="frj-hoop" type="button">🏀 ТОЧНЫЙ БРОСОК · F8</button>',
       '<div class="frj-hoop-msg" id="frj-hoop-msg">' + HOOP_HINT + '</div>',
+      '<div class="frj-diag" id="frj-diag" hidden title="нажми, чтобы скопировать"></div>',
       '<div class="frj-foot"><span id="frj-status">ищу движок… (войди в мир)</span>',
       '<span class="frj-keys">Esc — мышь</span></div>'
     ].join('');
@@ -640,6 +845,8 @@
     heightEl = panel.querySelector('#frj-height');
     slider = panel.querySelector('#frj-range');
     statusEl = panel.querySelector('#frj-status');
+    diagEl = panel.querySelector('#frj-diag');
+    diagEl.addEventListener('click', copyDiag);
     flyEl = panel.querySelector('#frj-fly');
     flyEl.addEventListener('click', () => {
       setFly(!flyOn);
@@ -650,7 +857,17 @@
       setNoclip(!noclipOn);
       noclipEl.blur();
     });
+    summitEl = panel.querySelector('#frj-summit');
+    summitEl.addEventListener('click', () => {
+      setSummitEntry(!summitEntry);
+      summitEl.blur();
+    });
     hoopMsgEl = panel.querySelector('#frj-hoop-msg');
+    const bellEl = panel.querySelector('#frj-bell');
+    bellEl.addEventListener('click', () => {
+      ringBell();
+      bellEl.blur();
+    });
     const hoopEl = panel.querySelector('#frj-hoop');
     hoopEl.addEventListener('click', () => {
       shootHoop();
@@ -675,7 +892,9 @@
 
     paint();
     paintFly();
+    paintSummit();
     place();
+    paintDiag();
     if (hooked) setStatus('движок подключён, жду мир…');
   }
 
@@ -683,6 +902,7 @@
     if (!panel && document.body && document.getElementById('world-root')) build();
     if (!panel) return;
     place();
+    paintDiag();
     if (engineSeen) updateStatus();
     else if (hooked) setStatus('движок подключён, жду мир…');
     else setStatus('ищу движок… (войди в мир)');
@@ -693,13 +913,27 @@
     setBoost: (n) => setBoost(n, true),
     setFly,
     setNoclip,
+    setSummitEntry,
     setFlySpeed: (n) => { flySpeed = Math.max(1, Math.min(20, Number(n) || 6.5)); },
     shoot: shootHoop,
+    ring: ringBell,
     solveHoop: (px, py, pz, hi) => solveHoop(GYM, px, py, pz, hi),
     get fly() { return flyOn; },
     get noclip() { return noclipOn; },
     get boost() { return boost; },
-    get flySpeed() { return flySpeed; }
+    get flySpeed() { return flySpeed; },
+    get fixes() { return fixCount; },
+    get sent() { return sentCount; },
+    get lastFixFrom() { return lastFixFrom; },
+    get fixLog() { return fixLog.slice(); },
+    diag: () => JSON.parse(diagJson()),
+    copyDiag,
+    get lastFix() { return lastFix; },
+    get lastFixFrame() { return lastFixFrame; },
+    get summitEntry() { return summitEntry; },
+    get summitInjected() { return summitInjected; },
+    get lastSwitchFrame() { return lastSwitchFrame; },
+    get lastSwitchReply() { return lastSwitchReply; }
   };
 
   setInterval(tick, 400);
